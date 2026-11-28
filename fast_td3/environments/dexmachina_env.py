@@ -1,15 +1,16 @@
 from dataclasses import dataclass, replace
+from typing import Any, Protocol, cast
 
 import torch
-
 from dexmachina.envs.base_env import BaseEnv
 from dexmachina.envs.benchmark_task import RunChoices, benchmark_spec
 from dexmachina.envs.constructors import get_all_env_cfg
 from dexmachina.envs.spec import EnvSpec
-from dexmachina.envs.vec_env import DexMachinaVecEnv
+from dexmachina.envs.vec_env import DexMachinaVecEnv, EnvInternals
 
 ENV_NAME_PREFIX = "dexmachina"
 ENV_NAME_SEPARATOR = "|"
+ENV_NAME_PARTS = 3
 # Caps the evaluation envs to avoid CUDA out-of-memory errors next to the training env.
 MAX_EVAL_ENVS = 32
 
@@ -17,7 +18,7 @@ MAX_EVAL_ENVS = 32
 def parse_env_name(env_name: str) -> tuple[str, str]:
     """Hand and clip from ``"dexmachina|<hand>|<clip>"``."""
     parts = env_name.split(ENV_NAME_SEPARATOR)
-    if len(parts) != 3 or parts[0] != ENV_NAME_PREFIX:
+    if len(parts) != ENV_NAME_PARTS or parts[0] != ENV_NAME_PREFIX:
         raise ValueError(
             f"env_name {env_name!r} is not 'dexmachina|<hand>|<clip>', e.g. 'dexmachina|allegro_hand|box-30-230'. "
             "The hand and clip decide the task, so there is no default for them."
@@ -44,6 +45,16 @@ def eval_env_kwargs(spec: EnvSpec, device: str) -> dict:
     return env_kwargs
 
 
+class FastTD3EnvInternals(EnvInternals, Protocol):
+    """The parts of `BaseEnv` this wrapper and train.py read beyond what `DexMachinaVecEnv` needs."""
+
+    max_episode_length: int
+    rew_dict: dict[str, torch.Tensor]
+    reward_module: Any
+
+    def set_curriculum(self, epoch: int) -> None: ...
+
+
 @dataclass(frozen=True)
 class DexMachinaEnvs:
     train: "GenesisFastTD3Wrapper"
@@ -54,14 +65,20 @@ def build_dexmachina_envs(spec: EnvSpec, device: str, num_eval_envs: int) -> Dex
     """Training env on the spec, plus an evaluation env on the same task."""
     train = GenesisFastTD3Wrapper(DexMachinaVecEnv.from_spec(spec, device, reward_overrides={}), rl_device=device)
     eval_spec = replace(spec, num_envs=min(num_eval_envs, MAX_EVAL_ENVS))
-    eval_env = GenesisFastTD3Wrapper(
-        DexMachinaVecEnv(BaseEnv(**eval_env_kwargs(eval_spec, device))), rl_device=device
-    )
+    eval_base_env = cast(EnvInternals, BaseEnv(**eval_env_kwargs(eval_spec, device)))
+    eval_env = GenesisFastTD3Wrapper(DexMachinaVecEnv(eval_base_env), rl_device=device)
     return DexMachinaEnvs(train=train, evaluation=eval_env)
 
 
-def advance_curriculum(envs: "GenesisFastTD3Wrapper", global_step: int, total_timesteps: int, current_epoch: int) -> int:
+def advance_curriculum(
+    envs: "GenesisFastTD3Wrapper", global_step: int, total_timesteps: int, current_epoch: int
+) -> int:
     """Spreads the spec's max_epochs evenly over the run; returns the curriculum epoch now in effect."""
+    if envs.spec is None:
+        raise ValueError(
+            "advance_curriculum needs the training env built from a spec (build_dexmachina_envs(...).train); "
+            "the evaluation env has no spec and no curriculum."
+        )
     epoch = (global_step * envs.spec.max_epochs) // total_timesteps
     if epoch > current_epoch:
         envs.base_env.set_curriculum(epoch)
@@ -76,7 +93,7 @@ class GenesisFastTD3Wrapper:
 
     def __init__(self, vec_env: DexMachinaVecEnv, rl_device="cuda:0"):
         self.vec_env = vec_env
-        self.base_env = vec_env.env
+        self.base_env = cast(FastTD3EnvInternals, vec_env.env)
         self.spec = vec_env.spec
         self.sim_device = rl_device
         self._clip_actions = self.base_env.action_clip
