@@ -11,6 +11,8 @@ from dexmachina.envs.vec_env import DexMachinaVecEnv, EnvInternals
 ENV_NAME_PREFIX = "dexmachina"
 ENV_NAME_SEPARATOR = "|"
 ENV_NAME_PARTS = 3
+# Per-env success flags and tracking errors of the last step, from dexmachina's reward module (rew_dict).
+ONLINE_METRIC_KEYS = ("success_2cm", "success_5cm", "pos_dist", "rot_dist", "arti_dist")
 # Caps the evaluation envs to avoid CUDA out-of-memory errors next to the training env.
 MAX_EVAL_ENVS = 32
 
@@ -153,25 +155,9 @@ class GenesisFastTD3Wrapper:
         infos["observations"] = {"raw": {"obs": info["final_obs"]}}
         infos["episode_info"] = info["log"]
 
-        # Success and Tracking Error Metrics for Online Validation
-        rew_dict = self.base_env.rew_dict
-        pos_dist = rew_dict.get("pos_dist", None)
-        rot_dist = rew_dict.get("rot_dist", None)
-        arti_dist = rew_dict.get("arti_dist", None)
-        if pos_dist is not None and rot_dist is not None:
-            # 2cm threshold: pos error < 0.02m and rot error < 0.20 rad (~11.5 deg)
-            succ_2cm = (pos_dist < 0.02) & (rot_dist < 0.20)
-            # 5cm threshold: pos error < 0.05m and rot error < 0.35 rad (~20 deg)
-            succ_5cm = (pos_dist < 0.05) & (rot_dist < 0.35)
-            if arti_dist is not None:
-                succ_2cm = succ_2cm & (arti_dist < 0.10)
-                succ_5cm = succ_5cm & (arti_dist < 0.15)
-            infos["success_2cm"] = succ_2cm
-            infos["success_5cm"] = succ_5cm
-            infos["pos_dist"] = pos_dist
-            infos["rot_dist"] = rot_dist
-            if arti_dist is not None:
-                infos["arti_dist"] = arti_dist
+        # Online validation metrics, as dexmachina's reward module computes them.
+        for key in ONLINE_METRIC_KEYS:
+            infos[key] = self.base_env.rew_dict[key]
 
         return obs, rew, dones, infos
 
